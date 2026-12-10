@@ -1,4 +1,6 @@
+
 name: Build HT StructureFusion v1.0.4 Phone and Watch8
+
 on:
   workflow_dispatch:
   push:
@@ -8,20 +10,28 @@ on:
       - 'app/**'
       - 'wear/**'
       - 'tests/**'
+
 jobs:
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
     permissions:
       contents: read
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.10.2'
+          cache-disabled: false
+
       - name: Unpack source
         run: |
           set -euo pipefail
@@ -31,32 +41,93 @@ jobs:
           test -f app/build.gradle
           test -f wear/build.gradle
           test -f signing/watch8-development.jks
-      - name: Android SDK 35 (use preinstalled SDK)
+
+      - name: Configure Maven repositories
+        run: |
+          cp settings.gradle settings.gradle.original
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("settings.gradle")
+          s = p.read_text()
+          s = s.replace(
+              "mavenCentral()",
+              "maven { url = uri('https://maven-central.storage-download.googleapis.com/maven2/') }; mavenCentral()"
+          )
+          p.write_text(s)
+          PY
+          cat settings.gradle
+
+      - name: Android SDK 35
         run: |
           set -euo pipefail
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
           printf 'sdk.dir=%s\n' "$SDK" > local.properties
+
           if [ ! -f "$SDK/platforms/android-35/android.jar" ] || [ ! -x "$SDK/build-tools/35.0.0/aapt2" ]; then
             MANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
             test -x "$MANAGER"
             (set +o pipefail; yes | "$MANAGER" --sdk_root="$SDK" --licenses)
             "$MANAGER" --sdk_root="$SDK" 'platforms;android-35' 'build-tools;35.0.0'
           fi
+
           test -f "$SDK/platforms/android-35/android.jar"
           test -x "$SDK/build-tools/35.0.0/aapt2"
-          echo "Android SDK 35 ready: $SDK"
+
       - name: HT and multi-alert regression
         run: bash tests/run-ht-only.sh
-      - name: Build both APKs
-        run: gradle :app:assembleDebug :wear:assembleDebug --no-daemon --stacktrace
+
+      - name: Build both APKs with retry
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for attempt in 1 2 3 4; do
+            echo "Build attempt $attempt of 4"
+
+            if gradle :app:assembleDebug :wear:assembleDebug \
+              --no-daemon \
+              --no-parallel \
+              --max-workers=2 \
+              --stacktrace \
+              -Dorg.gradle.internal.http.connectionTimeout=120000 \
+              -Dorg.gradle.internal.http.socketTimeout=120000 \
+              2>&1 | tee build-attempt.log; then
+              echo "Build successful"
+              exit 0
+            fi
+
+            if ! grep -Eqi '429|Too Many Requests|503|502|504|timed out|Connection reset' build-attempt.log; then
+              echo "Non-network build error detected"
+              exit 1
+            fi
+
+            if [ "$attempt" -lt 4 ]; then
+              delay=$((attempt * 60))
+              echo "Network error. Waiting ${delay}s"
+              sleep "$delay"
+            fi
+          done
+
+          echo "Build failed after four attempts"
+          exit 1
+
+      - name: Upload failure log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: BUILD-ERROR-LOG
+          path: build-attempt.log
+          if-no-files-found: ignore
+
       - name: Phone APK
         uses: actions/upload-artifact@v4
         with:
           name: PHONE-HT-StructureFusion-v1.0.4
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
       - name: Watch APK
         uses: actions/upload-artifact@v4
         with:
